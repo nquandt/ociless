@@ -28,6 +28,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -52,9 +53,11 @@ jobs:
           AZURE_STORAGE_ACCOUNT=devstoreaccount1 \
           AZURE_STORAGE_KEY=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw== \
           AZURE_BLOB_ENDPOINT=http://localhost:10000/devstoreaccount1 \
-          OCILESS_PUSH_TOKEN=conformance-token-0123456789 OCILESS_LISTEN=:5098 /tmp/ociless serve &
+          OCILESS_PUSH_TOKEN=conformance-token-0123456789 OCILESS_LISTEN=:5098 /tmp/ociless serve >/tmp/ociless.log 2>&1 &
+          PID=$!
           sleep 2
-          REGISTRY=localhost:5098 ./scripts/conformance.sh
+          REGISTRY=localhost:5098 ./scripts/conformance.sh || { tail -50 /tmp/ociless.log; exit 1; }
+          kill $PID
       - uses: actions/upload-artifact@v4
         if: always()
         with:
