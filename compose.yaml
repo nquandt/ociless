@@ -1,0 +1,50 @@
+# ociless locally: the same image as in Azure, with Azurite standing in for
+# Azure Blob Storage.
+#
+#   docker compose up -d --build        # registry at localhost:5000
+#   docker tag myapp localhost:5000/demo/myapp:1 && docker push localhost:5000/demo/myapp:1
+#   docker compose down                 # images survive (they are in Azurite's volume)
+#   docker compose down -v              # also delete them
+#
+# Docker treats localhost registries as trusted, so plain HTTP works with no
+# daemon settings. macOS: port 5000 is often taken by AirPlay Receiver; use
+# OCILESS_PORT=5050 docker compose up -d (and localhost:5050/...).
+#
+# No auth by default (OCILESS_OPEN=true). With tokens:
+#   OCILESS_OPEN=false OCILESS_PUSH_TOKEN=$(openssl rand -hex 24) docker compose up -d
+
+x-image: &image
+  image: ${OCILESS_IMAGE:-ghcr.io/nquandt/ociless:latest}
+  build: { context: . }
+
+services:
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite
+    command: azurite-blob --blobHost 0.0.0.0 --location /data --skipApiVersionCheck --loose
+    volumes: [azurite:/data]
+
+  registry:
+    <<: *image
+    command: [serve]
+    environment:
+      # Azurite's well-known development account (public, local only).
+      AZURE_STORAGE_ACCOUNT: devstoreaccount1
+      AZURE_STORAGE_KEY: Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==
+      AZURE_BLOB_ENDPOINT: http://azurite:10000/devstoreaccount1
+      OCILESS_CONTAINER: ociless
+      # Layers stream through the registry locally. In Azure they are
+      # redirected to Blob Storage (OCILESS_BLOB_READS=redirect).
+      OCILESS_BLOB_READS: proxy
+      OCILESS_OPEN: ${OCILESS_OPEN:-true}
+      OCILESS_PUSH_TOKEN: ${OCILESS_PUSH_TOKEN:-}
+      OCILESS_PULL_TOKEN: ${OCILESS_PULL_TOKEN:-}
+      OCILESS_PUBLIC_REPOS: ${OCILESS_PUBLIC_REPOS:-}
+      # Used by `docker compose run --rm registry prune`.
+      OCILESS_KEEP_TAGS: ${OCILESS_KEEP_TAGS:-5}
+      OCILESS_PIN_TAGS: ${OCILESS_PIN_TAGS:-latest}
+    ports: ["${OCILESS_PORT:-5000}:5000"]
+    depends_on: [azurite]
+    restart: on-failure
+
+volumes:
+  azurite: {}

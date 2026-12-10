@@ -1,0 +1,94 @@
+# Tests ociless and publishes its image to GitHub Container Registry, for
+# amd64 and arm64:
+#
+#   ghcr.io/nquandt/ociless:latest      the default branch
+#   ghcr.io/nquandt/ociless:sha-<7>     every build, for pinning a deploy
+#   ghcr.io/nquandt/ociless:1.2.3, :1.2 tags v1.2.3
+#
+# Pull requests test and build (both architectures) without pushing.
+# The first push creates a private package: make it public once in the
+# package settings so deployments can pull it without credentials.
+name: image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Azurite
+        run: |
+          docker run -d --name azurite -p 10000:10000 mcr.microsoft.com/azure-storage/azurite \
+            azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck --loose
+      - name: Vet and test (Azure store against Azurite)
+        env:
+          OCILESS_TEST_AZURITE: http://localhost:10000/devstoreaccount1
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go vet ./...
+          go test -race ./...
+      - name: OCI conformance (local directory storage)
+        run: ./scripts/conformance.sh
+      - name: OCI conformance (Azure Blob via Azurite, redirect reads)
+        run: |
+          go build -o /tmp/ociless ./cmd/ociless
+          AZURE_STORAGE_ACCOUNT=devstoreaccount1 \
+          AZURE_STORAGE_KEY=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw== \
+          AZURE_BLOB_ENDPOINT=http://localhost:10000/devstoreaccount1 \
+          OCILESS_PUSH_TOKEN=conformance-token-0123456789 OCILESS_LISTEN=:5098 /tmp/ociless serve &
+          sleep 2
+          REGISTRY=localhost:5098 ./scripts/conformance.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conformance-results
+          path: conformance-results/
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          build-args: VERSION=${{ steps.meta.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

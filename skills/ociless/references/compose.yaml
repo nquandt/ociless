@@ -1,0 +1,32 @@
+# ociless, a local container registry, with Azurite as its storage.
+# Save as compose.registry.yaml (or add both services to the project's
+# compose file), then:
+#
+#   docker compose -f compose.registry.yaml up -d
+#   docker push localhost:5000/<project>/<image>:dev
+#
+# Images survive `down` (they live in the azurite volume); `down -v` deletes them.
+# Port 5000 busy (macOS AirPlay Receiver)? Map "5050:5000" and use localhost:5050.
+services:
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite
+    command: azurite-blob --blobHost 0.0.0.0 --location /data --skipApiVersionCheck --loose
+    volumes: [registry-data:/data]
+
+  registry:
+    image: ghcr.io/nquandt/ociless:latest
+    # If the image can't be pulled, build it from source instead:
+    # build: { context: "https://github.com/nquandt/ociless.git#main" }
+    environment:
+      # Azurite's public development account (local only, not a secret).
+      AZURE_STORAGE_ACCOUNT: devstoreaccount1
+      AZURE_STORAGE_KEY: Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==
+      AZURE_BLOB_ENDPOINT: http://azurite:10000/devstoreaccount1
+      OCILESS_BLOB_READS: proxy
+      OCILESS_OPEN: "true" # no auth locally
+    ports: ["5000:5000"]
+    depends_on: [azurite]
+    restart: on-failure
+
+volumes:
+  registry-data: {}

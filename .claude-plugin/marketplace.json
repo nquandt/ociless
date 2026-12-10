@@ -1,0 +1,14 @@
+{
+  "name": "ociless",
+  "owner": {
+    "name": "nquandt"
+  },
+  "description": "ociless: a scale-to-zero OCI registry on Azure Blob Storage, with a skill that adds it to your project",
+  "plugins": [
+    {
+      "name": "ociless",
+      "source": "./",
+      "description": "Add a scale-to-zero container registry (ociless) to your project: local with Docker, push from CI, then Azure"
+    }
+  ]
+}

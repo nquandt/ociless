@@ -1,0 +1,10 @@
+*
+!go.mod
+!go.sum
+!cmd/
+!auth/
+!prune/
+!registry/
+!storage/
+**/*_test.go
+storage/storetest/
