@@ -142,9 +142,46 @@ func logger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, opts))
 }
 
+// warmStore does the Azure store's startup I/O while the server already
+// listens: a client's first requests (/v2/, the token) don't touch storage,
+// so this overlaps with them instead of delaying a cold start. It retries
+// for a while because the first start after a deploy can race the
+// identity's role assignment.
+func warmStore(ctx context.Context, st storage.Store, redirect bool, log *slog.Logger) {
+	az, ok := st.(*azstore.Store)
+	if !ok {
+		return
+	}
+	start := time.Now()
+	for i := 0; ; i++ {
+		err := az.Init(ctx)
+		if err == nil {
+			break
+		}
+		if i >= 8 || ctx.Err() != nil {
+			log.Error("storage is not reachable; requests that need it will fail", "err", err)
+			return
+		}
+		log.Warn("storage not ready yet; retrying", "err", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Duration(i+1) * 2 * time.Second):
+		}
+	}
+	if redirect {
+		if err := az.Warm(ctx); err != nil {
+			log.Warn("could not fetch the user delegation key yet", "err", err)
+		}
+	}
+	log.Info("storage ready", "ms", time.Since(start).Milliseconds())
+}
+
 // openStore picks Azure Blob when an account or connection string is set,
-// otherwise a local directory.
-func openStore(ctx context.Context) (storage.Store, string, error) {
+// otherwise a local directory. With background set, the Azure store's
+// network setup (token, container check) runs after the call returns, so
+// the server can listen at once; see warmStore.
+func openStore(ctx context.Context, background bool) (storage.Store, string, error) {
 	kind := env("OCILESS_STORAGE", "")
 	if kind == "" {
 		kind = "fs"
@@ -163,6 +200,7 @@ func openStore(ctx context.Context) (storage.Store, string, error) {
 			Prefix:           env("OCILESS_PREFIX", ""),
 			PublicEndpoint:   env("OCILESS_REDIRECT_ENDPOINT", ""),
 			ReadOnly:         envBool("OCILESS_READ_ONLY"),
+			DeferInit:        background,
 		}
 		var st *azstore.Store
 		var err error
@@ -259,7 +297,7 @@ func serve() error {
 	if err != nil {
 		return err
 	}
-	st, where, err := openStore(ctx)
+	st, where, err := openStore(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -323,6 +361,7 @@ func serve() error {
 		"immutableTags", rcfg.ImmutableTags, "cacheRules", len(cache), "webhooks", len(hooks), "ui", rcfg.UI != nil)
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServe() }()
+	go warmStore(ctx, st, reads == registry.ReadsRedirect, log)
 	select {
 	case err := <-errc:
 		return err
@@ -361,7 +400,7 @@ func runPrune(args []string) error {
 	if err != nil {
 		return err
 	}
-	st, where, err := openStore(ctx)
+	st, where, err := openStore(ctx, false)
 	if err != nil {
 		return err
 	}

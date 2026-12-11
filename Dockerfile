@@ -1,4 +1,6 @@
-# ociless: one static binary on distroless, about 25 MB.
+# ociless: one static binary on an empty base, two layers, about 6 MB
+# compressed. Small and few layers make the pull part of a Container Apps
+# cold start as short as it can be.
 #
 #   docker build -t ociless .
 #   docker run -p 5000:5000 -e OCILESS_OPEN=true ociless          # local directory storage in /data
@@ -11,7 +13,10 @@
 # Behind a TLS-intercepting proxy, pass its CA:  --secret id=extra_ca,src=<ca.pem>
 ARG GO_IMAGE=golang:1.26
 ARG NODE_IMAGE=node:22-alpine
+# Where the CA bundle and the nonroot user come from (only those files are copied).
 ARG BASE=gcr.io/distroless/static-debian12:nonroot
+
+FROM --platform=$BUILDPLATFORM ${BASE} AS base
 
 # The web UI (web/ -> ui/dist), embedded into the binary.
 FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web
@@ -33,14 +38,17 @@ RUN --mount=type=secret,id=extra_ca,required=false \
     go mod download
 COPY . .
 COPY --from=web /src/ui/dist ./ui/dist
-RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags="-s -w -X main.version=${VERSION}" -o /out/ociless ./cmd/ociless && \
-    mkdir -p /out/data
+RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags="-s -w -X main.version=${VERSION}" -o /rootfs/usr/local/bin/ociless ./cmd/ociless && \
+    mkdir -p /rootfs/etc/ssl/certs /rootfs/tmp /out/data && chmod 1777 /rootfs/tmp
+COPY --from=base /etc/passwd /etc/group /rootfs/etc/
+COPY --from=base /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/
 
-FROM ${BASE}
+FROM scratch
 LABEL org.opencontainers.image.source=https://github.com/nquandt/ociless \
       org.opencontainers.image.description="Scale-to-zero OCI registry on object storage (Azure Blob)"
-COPY --from=build /out/ociless /usr/local/bin/ociless
+COPY --from=build /rootfs /
 COPY --from=build --chown=65532:65532 /out/data /data
+USER 65532:65532
 ENV OCILESS_DATA_DIR=/data
 EXPOSE 5000
 HEALTHCHECK --interval=30s --timeout=5s CMD ["/usr/local/bin/ociless", "health"]

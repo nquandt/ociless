@@ -354,7 +354,10 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
             {
               type: 'Readiness'
               httpGet: { path: '/healthz', port: 5000 }
-              periodSeconds: 5
+              // ociless listens within milliseconds; probing every second
+              // lets a replica that scaled from zero take traffic at once
+              // instead of waiting for the next 5-second probe.
+              periodSeconds: 1
               failureThreshold: 3
             }
           ]

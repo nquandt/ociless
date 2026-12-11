@@ -341,9 +341,13 @@ apps at the new registry.
 ## 8. Limits
 
 - **Cold start.** The first request after the registry scaled to zero waits
-  for a replica: a few seconds (the image is about 25 MB and the process
-  starts in milliseconds). Clients don't time out on this. `MIN_REPLICAS=1`
-  removes it.
+  for a replica: a few seconds, nearly all of it Container Apps placing the
+  replica. ociless keeps its own part small: the image is two layers and
+  about 6 MB compressed, the process listens within ~20 ms, and the storage
+  setup (managed-identity token, container check, the key that signs
+  redirect URLs) runs in the background while the client's first requests
+  (`/v2/`, the token), which don't touch storage, are answered. Clients
+  don't time out on this. `MIN_REPLICAS=1` removes it.
 - **One request per layer push, up to about 4 minutes.** Container Apps ends
   requests after 240 seconds. Docker and buildkit push each layer in one
   request: a layer of a few GB from a CI runner fits easily; a very large

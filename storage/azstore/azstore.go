@@ -61,6 +61,11 @@ type Config struct {
 	// ReadOnly skips creating the container (a replica reading a
 	// geo-secondary endpoint or a replicated account).
 	ReadOnly bool
+	// DeferInit makes New do no network I/O: the caller runs Init (and
+	// Warm) itself, e.g. in the background so a cold start can begin
+	// serving before the managed-identity token and the container check
+	// come back.
+	DeferInit bool
 }
 
 // Store is an Azure Blob storage.Store.
@@ -137,14 +142,40 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 	}
 	s.endpoint = strings.TrimSuffix(s.svc.URL(), "/")
 	s.ctr = s.svc.NewContainerClient(cfg.Container)
-	if cfg.ReadOnly {
+	if cfg.DeferInit {
 		return s, nil
+	}
+	if err := s.Init(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Init creates the container if it is missing (a read-only store only
+// checks that it can reach it). Either way it fetches the first
+// access token, so later requests don't wait for one.
+func (s *Store) Init(ctx context.Context) error {
+	if s.cfg.ReadOnly {
+		if err := s.Ping(ctx); err != nil {
+			return fmt.Errorf("azstore: container %s: %w", s.cfg.Container, err)
+		}
+		return nil
 	}
 	if _, err := s.ctr.Create(ctx, nil); err != nil &&
 		!bloberror.HasCode(err, bloberror.ContainerAlreadyExists, bloberror.AuthorizationPermissionMismatch, bloberror.AuthorizationFailure) {
-		return nil, fmt.Errorf("azstore: create container %s: %w", cfg.Container, err)
+		return fmt.Errorf("azstore: create container %s: %w", s.cfg.Container, err)
 	}
-	return s, nil
+	return nil
+}
+
+// Warm fetches the user delegation key that signs redirect URLs, so the
+// first blob pull doesn't wait for it. A no-op with an account key.
+func (s *Store) Warm(ctx context.Context) error {
+	if s.shared || s.key != nil {
+		return nil
+	}
+	_, err := s.delegation(ctx, time.Now().Add(time.Hour))
+	return err
 }
 
 // parseConnectionString reads AccountName and AccountKey.
