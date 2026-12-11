@@ -1,3 +1,5 @@
 conformance-results/
 data/
 /ociless
+ui/dist/*
+!ui/dist/.gitkeep

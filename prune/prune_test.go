@@ -31,7 +31,11 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	a, _ := auth.New(auth.Config{Open: true})
-	srv := httptest.NewServer(registry.New(registry.Config{Store: st, Auth: a, BlobReads: registry.ReadsProxy}))
+	h, err := registry.New(registry.Config{Store: st, Auth: a, BlobReads: registry.ReadsProxy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	return &env{t: t, st: st, srv: srv}
 }

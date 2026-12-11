@@ -58,6 +58,9 @@ type Config struct {
 	BlockSize int
 	// Parallel is the number of blocks staged at once per stream (default 4).
 	Parallel int
+	// ReadOnly skips creating the container (a replica reading a
+	// geo-secondary endpoint or a replicated account).
+	ReadOnly bool
 }
 
 // Store is an Azure Blob storage.Store.
@@ -134,6 +137,9 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 	}
 	s.endpoint = strings.TrimSuffix(s.svc.URL(), "/")
 	s.ctr = s.svc.NewContainerClient(cfg.Container)
+	if cfg.ReadOnly {
+		return s, nil
+	}
 	if _, err := s.ctr.Create(ctx, nil); err != nil &&
 		!bloberror.HasCode(err, bloberror.ContainerAlreadyExists, bloberror.AuthorizationPermissionMismatch, bloberror.AuthorizationFailure) {
 		return nil, fmt.Errorf("azstore: create container %s: %w", cfg.Container, err)

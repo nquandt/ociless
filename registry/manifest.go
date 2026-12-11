@@ -125,6 +125,11 @@ func (s *Server) resolve(ctx context.Context, name, ref string) (Digest, error) 
 
 func (s *Server) getManifest(q *request) error {
 	ctx := q.ctx()
+	if rule, urepo := s.cacheRule(q.name); rule != nil {
+		if err := s.fillManifest(q, rule, urepo); err != nil {
+			return err
+		}
+	}
 	d, err := s.resolve(ctx, q.name, q.ref)
 	if err != nil {
 		return err
@@ -163,11 +168,19 @@ func (s *Server) getManifest(q *request) error {
 	defer rc.Close()
 	q.w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(q.w, rc)
+	tag := ""
+	if !IsDigest(q.ref) {
+		tag = q.ref
+	}
+	s.notify(q, Event{Action: ActionPull, Repository: q.name, Tag: tag, Digest: d.String(), MediaType: mt, Size: info.Size})
 	return nil
 }
 
 func (s *Server) putManifest(q *request) error {
 	ctx := q.ctx()
+	if err := s.writable(ctx, q.name); err != nil {
+		return err
+	}
 	body, err := io.ReadAll(io.LimitReader(q.r.Body, s.cfg.MaxManifestSize+1))
 	if err != nil {
 		return err
@@ -206,6 +219,17 @@ func (s *Server) putManifest(q *request) error {
 		return errf(http.StatusBadRequest, codeManifestInvalid, "invalid tag %q", q.ref)
 	}
 
+	if tag != "" {
+		why, err := s.tagProtected(ctx, q.name, tag)
+		if err != nil {
+			return err
+		}
+		if why != "" {
+			if cur, err := s.resolve(ctx, q.name, tag); err == nil && cur != d {
+				return errf(http.StatusForbidden, codeDenied, "tag %s is %s: it already points to %s", tag, why, cur)
+			}
+		}
+	}
 	if err := s.checkReferences(ctx, q.name, m); err != nil {
 		return err
 	}
@@ -245,6 +269,7 @@ func (s *Server) putManifest(q *request) error {
 	if err := s.store.Put(ctx, CatalogKey(q.name), nil, nil); err != nil {
 		return err
 	}
+	s.notify(q, Event{Action: ActionPush, Repository: q.name, Tag: tag, Digest: d.String(), MediaType: mt, Size: int64(len(body))})
 	h := q.w.Header()
 	h.Set("Location", fmt.Sprintf("/v2/%s/manifests/%s", q.name, d))
 	h.Set("Docker-Content-Digest", d.String())
@@ -329,17 +354,29 @@ func (s *Server) checkReference(ctx context.Context, name string, desc Descripto
 
 func (s *Server) deleteManifest(q *request) error {
 	ctx := q.ctx()
+	if err := s.writable(ctx, q.name); err != nil {
+		return err
+	}
 	if !IsDigest(q.ref) {
 		// Deleting a tag removes only the tag.
 		if !ValidTag(q.ref) {
 			return errf(http.StatusBadRequest, codeManifestInvalid, "invalid tag %q", q.ref)
 		}
-		if _, err := s.store.Stat(ctx, TagKey(q.name, q.ref)); isNotFound(err) {
-			return errf(http.StatusNotFound, codeManifestUnknown, "tag %s not found", q.ref)
+		d, err := s.resolve(ctx, q.name, q.ref)
+		if err != nil {
+			return err
+		}
+		why, err := s.tagProtected(ctx, q.name, q.ref)
+		if err != nil {
+			return err
+		}
+		if why != "" {
+			return errf(http.StatusForbidden, codeDenied, "tag %s is %s", q.ref, why)
 		}
 		if err := s.store.Delete(ctx, TagKey(q.name, q.ref)); err != nil {
 			return err
 		}
+		s.notify(q, Event{Action: ActionDelete, Repository: q.name, Tag: q.ref, Digest: d.String()})
 		q.w.WriteHeader(http.StatusAccepted)
 		return nil
 	}
@@ -352,9 +389,17 @@ func (s *Server) deleteManifest(q *request) error {
 	} else if err != nil {
 		return err
 	}
+	why, err := s.deleteProtected(ctx, q.name, d)
+	if err != nil {
+		return err
+	}
+	if why != "" {
+		return errf(http.StatusForbidden, codeDenied, "manifest %s cannot be deleted: %s", d, why)
+	}
 	if err := DeleteManifest(ctx, s.store, q.name, d); err != nil {
 		return err
 	}
+	s.notify(q, Event{Action: ActionDelete, Repository: q.name, Digest: d.String()})
 	q.w.WriteHeader(http.StatusAccepted)
 	return nil
 }
@@ -363,22 +408,12 @@ func (s *Server) deleteManifest(q *request) error {
 // point to it, its referrer entry and its link. The content itself stays
 // until the blob prune removes it.
 func DeleteManifest(ctx context.Context, st storage.Store, name string, d Digest) error {
-	var tags []string
-	err := st.List(ctx, RepoPrefix(name)+"_tags/", func(i storage.Info) error {
-		if i.Meta["digest"] == d.String() {
-			tags = append(tags, i.Key)
-		} else if i.Meta["digest"] == "" {
-			if got, _ := readSmall(ctx, st, i.Key); strings.TrimSpace(got) == d.String() {
-				tags = append(tags, i.Key)
-			}
-		}
-		return nil
-	})
+	tags, err := TagsOf(ctx, st, name, d)
 	if err != nil {
 		return err
 	}
-	for _, k := range tags {
-		if err := st.Delete(ctx, k); err != nil {
+	for _, t := range tags {
+		if err := st.Delete(ctx, TagKey(name, t)); err != nil {
 			return err
 		}
 	}

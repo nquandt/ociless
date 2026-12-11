@@ -43,6 +43,11 @@ func (s *Server) getBlob(q *request) error {
 		return errf(http.StatusBadRequest, codeDigestInvalid, "invalid digest %q", q.ref)
 	}
 	unknown := errf(http.StatusNotFound, codeBlobUnknown, "blob %s not found in %s", d, q.name)
+	if rule, urepo := s.cacheRule(q.name); rule != nil {
+		if err := s.fillBlob(ctx, rule, urepo, q.name, d); err != nil {
+			return err
+		}
+	}
 	ok, err := s.inRepo(ctx, q.name, d)
 	if err != nil {
 		return err
@@ -137,6 +142,9 @@ func parseRange(h string, size int64) (off, n int64, partial bool, err error) {
 }
 
 func (s *Server) deleteBlob(q *request) error {
+	if err := s.writable(q.ctx(), q.name); err != nil {
+		return err
+	}
 	d, err := ParseDigest(q.ref)
 	if err != nil {
 		return errf(http.StatusBadRequest, codeDigestInvalid, "invalid digest %q", q.ref)
@@ -191,6 +199,9 @@ func (s *Server) uploadLocation(q *request, id string) string {
 }
 
 func (s *Server) startUpload(q *request) error {
+	if err := s.writable(q.ctx(), q.name); err != nil {
+		return err
+	}
 	ctx := q.ctx()
 	if q.ref != "" {
 		return errf(http.StatusMethodNotAllowed, codeUnsupported, "POST starts an upload at /v2/<name>/blobs/uploads/")

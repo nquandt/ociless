@@ -153,9 +153,9 @@ func (s *Server) token(q *request) error {
 		scopes = r.PostForm["scope"]
 		switch r.PostForm.Get("grant_type") {
 		case "password":
-			id, err = s.auth.Password(r.PostForm.Get("password"))
+			id, err = s.auth.Password(r.Context(), r.PostForm.Get("password"))
 		case "refresh_token":
-			id, err = s.auth.Password(r.PostForm.Get("refresh_token"))
+			id, err = s.auth.Password(r.Context(), r.PostForm.Get("refresh_token"))
 		default:
 			id, err = s.auth.Identify(r)
 		}

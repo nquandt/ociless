@@ -108,3 +108,36 @@ build:
 `docker login`, `docker build`, `docker push`. Or without a Docker daemon:
 `crane auth login`, `crane push` / `ko` / `jib` / `buildah` all speak the
 same API.
+
+## GitHub Actions with Entra ID (no push token)
+
+When the registry was deployed with `AUTH=entra`, use OIDC: create a
+user-assigned managed identity (or app registration) with a federated
+credential for the repository (`repo:<owner>/<repo>:ref:refs/heads/main`),
+give it `Registry.Push` (re-run the deploy with `PUSHERS=<its client id>`),
+and set the variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
+`REGISTRY_CLIENT_ID` (the registry's app) and `REGISTRY`.
+
+```yaml
+permissions:
+  id-token: write
+  contents: read
+steps:
+  - uses: actions/checkout@v4
+  - uses: azure/login@v2
+    with:
+      client-id: ${{ vars.AZURE_CLIENT_ID }}
+      tenant-id: ${{ vars.AZURE_TENANT_ID }}
+      allow-no-subscriptions: true
+  - name: Log in to the registry
+    run: |
+      az account get-access-token --scope api://${{ vars.REGISTRY_CLIENT_ID }}/.default --query accessToken -o tsv |
+        docker login ${{ vars.REGISTRY }} -u 00000000-0000-0000-0000-000000000000 --password-stdin
+  - uses: docker/setup-buildx-action@v3
+  - uses: docker/build-push-action@v6
+    with:
+      push: true
+      tags: ${{ vars.REGISTRY }}/acme/api:${{ github.sha }}
+```
+
+The token lasts about an hour, enough for a build; log in again in long jobs.

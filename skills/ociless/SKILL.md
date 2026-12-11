@@ -80,6 +80,14 @@ resources (cents a month idle), so confirm the subscription, resource group,
 region and name prefix with the user before running anything. It ends with a
 registry host name, a push token and a pull token.
 
+Ask whether the team uses Microsoft Entra ID for access. If yes (and the user
+may create app registrations), deploy with `AUTH=entra` (or `both` to keep a
+push token for CI that has no Azure identity): people and pipelines then sign
+in with their own identity and nobody stores a push token. A pull token is
+still created: Container Apps and AKS can only pull from ACR with a managed
+identity. Details in `references/azure.md` and the repository's
+docs/entra.md.
+
 ## 4. CI pushes to the registry
 
 Follow `references/ci.md` for the project's CI. In short: log in to the
@@ -88,6 +96,12 @@ never in the repository), tag images `<host>/<project>/<image>:<commit sha>`
 plus one moving tag (`latest`), and push. Replace an ACR login and push if
 the project had one; keep `az acr build` steps only if the user wants ACR to
 stay.
+
+With Entra (`AUTH=entra`), CI logs in with OIDC instead of a secret: an
+identity with a federated credential for the repository and the
+`Registry.Push` role (or an access entry for its repositories), then
+`az account get-access-token --scope api://<client id>/.default` piped to
+`docker login`. `references/ci.md` has the workflow.
 
 Setting CI secrets is an outward action: show the user the commands
 (`gh secret set REGISTRY_PUSH_TOKEN`, `gh variable set REGISTRY --body <host>`)
@@ -107,6 +121,20 @@ after 14 days. Make sure what production runs on is kept: pin the tag it
 deploys (`PIN_TAGS=latest,prod` when deploying the registry) or deploy by
 commit tag with `KEEP_TAGS` larger than the builds between deploys. Mention
 this to the user when you wire deployments.
+
+## 7. Extras, when they fit the project
+
+- **Base images from Docker Hub** in Dockerfiles or manifests: suggest a
+  pull-through cache (`CACHE=docker.io=docker.io` when deploying) and
+  `FROM <host>/docker.io/library/node:22`: builds stop hitting Docker Hub's
+  limits.
+- **Release tags** (`v1.2.3`): `IMMUTABLE_TAGS=v*` so a release can't be
+  overwritten; `ociless lock <repo>:<tag>` for what production runs.
+- **Deploy on push** or notifications: a webhook (`WEBHOOKS_FILE`), with the
+  same payload format as ACR's.
+- **Scanning**: scan in CI before the push (Trivy) and attach the SBOM with
+  `oras attach`; the registry doesn't scan.
+- The web UI is at `https://<host>/ui/`.
 
 ## Rules
 

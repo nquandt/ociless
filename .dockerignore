@@ -6,5 +6,11 @@
 !prune/
 !registry/
 !storage/
+!upstream/
+!webhook/
+!ui/ui.go
+!ui/dist/.gitkeep
+!web/
+web/node_modules/
 **/*_test.go
 storage/storetest/

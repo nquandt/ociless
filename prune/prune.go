@@ -37,7 +37,8 @@ type Options struct {
 	// every tag.
 	KeepTags int
 	// Pins are tag patterns (path.Match syntax: "prod", "v*", "release-*")
-	// that are never deleted.
+	// that are never deleted. Locked tags, manifests and repositories are
+	// kept as well; pass the registry's immutable tag patterns here too.
 	Pins []string
 	// KeepUntagged keeps manifests that no kept tag reaches. Off by
 	// default: an image whose tag moved or was deleted goes after Grace.
@@ -86,6 +87,10 @@ type repo struct {
 	layers    map[string]entry   // digest -> link
 	referrers map[string][]entry // subject digest -> referrer entries
 	catalog   bool
+	// Locks: a locked repository keeps everything.
+	lockedRepo      bool
+	lockedTags      map[string]bool
+	lockedManifests map[string]bool
 }
 
 // Run prunes st.
@@ -182,7 +187,8 @@ func (p *pruner) load(ctx context.Context) (map[string]*repo, error) {
 	get := func(name string) *repo {
 		r := repos[name]
 		if r == nil {
-			r = &repo{name: name, manifests: map[string]entry{}, layers: map[string]entry{}, referrers: map[string][]entry{}}
+			r = &repo{name: name, manifests: map[string]entry{}, layers: map[string]entry{}, referrers: map[string][]entry{},
+				lockedTags: map[string]bool{}, lockedManifests: map[string]bool{}}
 			repos[name] = r
 		}
 		return r
@@ -211,6 +217,17 @@ func (p *pruner) load(ctx context.Context) (map[string]*repo, error) {
 		case strings.HasPrefix(sub, "_layers/"):
 			if d, err := registry.DigestFromPath(strings.TrimPrefix(sub, "_layers/")); err == nil {
 				r.layers[d.String()] = entry{key: i.Key, digest: d.String(), modified: i.Modified}
+			}
+		case strings.HasPrefix(sub, "_locks/"):
+			scope, target, ok := registry.ParseLockKey(strings.TrimPrefix(sub, "_locks/"))
+			switch {
+			case !ok:
+			case scope == registry.LockRepository:
+				r.lockedRepo = true
+			case scope == registry.LockTag:
+				r.lockedTags[target] = true
+			case scope == registry.LockManifest:
+				r.lockedManifests[target] = true
 			}
 		case strings.HasPrefix(sub, "_referrers/"):
 			parts := strings.Split(strings.TrimPrefix(sub, "_referrers/"), "/")
@@ -256,8 +273,9 @@ func (p *pruner) repo(ctx context.Context, r *repo, keep map[string]bool) error 
 	var roots []string
 	kept, keptTags := 0, 0
 	for _, t := range r.tags {
-		keepIt := p.pinned(t.name) || p.o.KeepTags <= 0 || kept < p.o.KeepTags
-		if keepIt && !p.pinned(t.name) {
+		pinned := p.pinned(t.name) || r.lockedRepo || r.lockedTags[t.name]
+		keepIt := pinned || p.o.KeepTags <= 0 || kept < p.o.KeepTags
+		if keepIt && !pinned {
 			kept++
 		}
 		if keepIt {
@@ -274,7 +292,7 @@ func (p *pruner) repo(ctx context.Context, r *repo, keep map[string]bool) error 
 		}
 	}
 	for h, m := range r.manifests {
-		if p.o.KeepUntagged || p.young(m.modified) {
+		if p.o.KeepUntagged || p.young(m.modified) || r.lockedRepo || r.lockedManifests[h] {
 			roots = append(roots, h)
 		}
 	}

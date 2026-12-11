@@ -11,6 +11,14 @@
 // The registry keeps no state of its own, so it scales out and back to zero
 // freely. Storage access uses a user-assigned managed identity; shared key
 // access is disabled on the account.
+//
+// Sign-in: static tokens (pushToken, pullToken, accessConfig), Microsoft
+// Entra ID (entraClientId: app roles Registry.Pull/Push/Delete, validated by
+// the registry itself), or both.
+//
+// Replica: set readOnly and existingStorageAccountId (and blobEndpoint for a
+// geo-secondary endpoint) to serve another deployment's images read-only,
+// e.g. from a second region. See docs/replicas.md.
 
 targetScope = 'resourceGroup'
 
@@ -24,9 +32,9 @@ param location string = resourceGroup().location
 @description('The ociless image. Pin a tag (sha-<7> or a version) for repeatable deploys.')
 param image string = 'ghcr.io/nquandt/ociless:latest'
 
-@description('Static token for CI: push, pull and delete in pushRepos. At least 16 characters. Use it as the password with any username: docker login <registry> -u ci -p <token>.')
+@description('Static token for CI: push, pull and delete in pushRepos. At least 16 characters. Use it as the password with any username: docker login <registry> -u ci -p <token>. Empty: no push token (Entra only).')
 @secure()
-param pushToken string
+param pushToken string = ''
 
 @description('Optional static token for pulls only (Container Apps, AKS, people): pull in pullRepos.')
 @secure()
@@ -45,6 +53,44 @@ param publicRepos string = ''
 {"name":"acme-pull","token":"<secret>","pull":["acme/*"]}]. Kept as a secret. See docs/setup.md#tokens.''')
 @secure()
 param accessConfig string = ''
+
+@description('App registration (client ID) for Microsoft Entra ID sign-in. Empty: off. deploy.sh with AUTH=entra creates it, with the app roles Registry.Pull, Registry.Push and Registry.Delete.')
+param entraClientId string = ''
+
+@description('Tenant that issues the Entra tokens.')
+param entraTenantId string = tenant().tenantId
+
+@description('Key that signs the short-lived tokens the registry mints (32+ characters), shared by all replicas. Needed for scoped `ociless grant` tokens with Entra only; deploy.sh generates one and keeps it.')
+@secure()
+param signingKey string = ''
+
+@description('Tag patterns that can be pushed once and never moved or deleted (the prune keeps them too), comma-separated: v*,release-*.')
+param immutableTags string = ''
+
+@description('''Pull-through cache rules, as JSON (kept as a secret, it may hold passwords):
+[{"prefix":"docker.io","upstream":"docker.io","username":"me","password":"<token>"},{"prefix":"mcr","upstream":"mcr.microsoft.com"}]
+or the short form docker.io=docker.io,mcr=mcr.microsoft.com. Empty: no cache.''')
+@secure()
+param cacheConfig string = ''
+
+@description('How long a cached tag is used before the upstream is checked again.')
+param cacheTtl string = '1h'
+
+@description('''Webhooks, as JSON (kept as a secret): [{"url":"https://example.com/hook","secret":"<hmac key>","events":["push","delete"],"repos":["acme/*"]}].''')
+@secure()
+param webhooks string = ''
+
+@description('Serve the web UI at /ui/.')
+param ui bool = true
+
+@description('Refuse every push and delete: a replica serving another deployment\'s storage.')
+param readOnly bool = false
+
+@description('Use this existing storage account (resource ID) instead of creating one, e.g. the primary\'s account for a replica, or an object-replication destination. The identity gets Storage Blob Data Reader (readOnly) or Contributor on it.')
+param existingStorageAccountId string = ''
+
+@description('Blob endpoint to use instead of the account\'s primary one, e.g. https://<account>-secondary.blob.core.windows.net/ for a read-only replica of an RA-GRS / RA-GZRS account.')
+param blobEndpoint string = ''
 
 @description('redirect: layer downloads go straight from Blob by a signed URL (cheap, fast). proxy: they stream through the app (use when the storage account must not be reachable by clients).')
 @allowed(['redirect', 'proxy'])
@@ -109,13 +155,17 @@ var sizes = {
 }
 var blobContainer = 'ociless'
 var storageBlobDataContributor = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+var storageBlobDataReader = '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
+var createStorage = empty(existingStorageAccountId)
+var existingParts = split(existingStorageAccountId, '/')
+var runPrune = prune && !readOnly
 
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
   name: 'id-${name}'
   location: location
 }
 
-resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = if (createStorage) {
   name: storageAccountName
   location: location
   kind: 'StorageV2'
@@ -129,7 +179,7 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   }
 }
 
-resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
+resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = if (createStorage) {
   parent: storage
   name: 'default'
   properties: {
@@ -137,7 +187,7 @@ resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01'
   }
 }
 
-resource container 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+resource container 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = if (createStorage) {
   parent: blobService
   name: blobContainer
   properties: { publicAccess: 'None' }
@@ -145,7 +195,7 @@ resource container 'Microsoft.Storage/storageAccounts/blobServices/containers@20
 
 // Uploads that were started and never finished: gone after a day, even
 // without the prune job.
-resource lifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2023-05-01' = {
+resource lifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2023-05-01' = if (createStorage) {
   parent: storage
   name: 'default'
   properties: {
@@ -166,7 +216,7 @@ resource lifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2023-05
 }
 
 // Read and write blobs, and sign user delegation SAS for the redirects.
-resource blobRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+resource blobRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (createStorage) {
   scope: storage
   name: guid(storage.id, identity.id, storageBlobDataContributor)
   properties: {
@@ -175,6 +225,22 @@ resource blobRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataContributor)
   }
 }
+
+// Existing account (replica): the role goes where the account is.
+module existingRole 'modules/blob-role.bicep' = if (!createStorage) {
+  name: 'ociless-${name}-blob-role'
+  scope: resourceGroup(createStorage ? subscription().subscriptionId : existingParts[2], createStorage ? resourceGroup().name : existingParts[4])
+  params: {
+    storageAccountName: createStorage ? 'unused' : existingParts[8]
+    principalId: identity.properties.principalId
+    roleId: readOnly ? storageBlobDataReader : storageBlobDataContributor
+  }
+}
+
+var storageName = createStorage ? storage.name : existingParts[8]
+var endpoint = !empty(blobEndpoint)
+  ? blobEndpoint
+  : (createStorage ? storage!.properties.primaryEndpoints.blob : existingRole!.outputs.blobEndpoint)
 
 resource logs 'Microsoft.OperationalInsights/workspaces@2023-09-01' = if (empty(environmentId)) {
   name: 'log-${name}'
@@ -202,28 +268,50 @@ resource newEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' = if (emp
 var envId = empty(environmentId) ? newEnvironment.id : environmentId
 
 var storageEnv = [
-  { name: 'AZURE_STORAGE_ACCOUNT', value: storage.name }
-  { name: 'AZURE_BLOB_ENDPOINT', value: storage.properties.primaryEndpoints.blob }
+  { name: 'AZURE_STORAGE_ACCOUNT', value: storageName }
+  { name: 'AZURE_BLOB_ENDPOINT', value: endpoint }
   { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
   { name: 'OCILESS_CONTAINER', value: blobContainer }
   { name: 'OCILESS_LOG_FORMAT', value: 'json' }
+  { name: 'OCILESS_READ_ONLY', value: string(readOnly) }
+  { name: 'OCILESS_IMMUTABLE_TAGS', value: immutableTags }
 ]
 
 var secrets = concat(
-  [{ name: 'push-token', value: pushToken }],
+  empty(pushToken) ? [] : [{ name: 'push-token', value: pushToken }],
   empty(pullToken) ? [] : [{ name: 'pull-token', value: pullToken }],
-  empty(accessConfig) ? [] : [{ name: 'access-config', value: accessConfig }]
+  empty(accessConfig) ? [] : [{ name: 'access-config', value: accessConfig }],
+  empty(signingKey) ? [] : [{ name: 'signing-key', value: signingKey }],
+  empty(cacheConfig) ? [] : [{ name: 'cache-config', value: cacheConfig }],
+  empty(webhooks) ? [] : [{ name: 'webhooks', value: webhooks }]
 )
 
 var authEnv = concat(
   [
-    { name: 'OCILESS_PUSH_TOKEN', secretRef: 'push-token' }
     { name: 'OCILESS_PUSH_REPOS', value: pushRepos }
     { name: 'OCILESS_PULL_REPOS', value: pullRepos }
     { name: 'OCILESS_PUBLIC_REPOS', value: publicRepos }
   ],
+  empty(pushToken) ? [] : [{ name: 'OCILESS_PUSH_TOKEN', secretRef: 'push-token' }],
   empty(pullToken) ? [] : [{ name: 'OCILESS_PULL_TOKEN', secretRef: 'pull-token' }],
-  empty(accessConfig) ? [] : [{ name: 'OCILESS_ACCESS', secretRef: 'access-config' }]
+  empty(accessConfig) ? [] : [{ name: 'OCILESS_ACCESS', secretRef: 'access-config' }],
+  empty(signingKey) ? [] : [{ name: 'OCILESS_SIGNING_KEY', secretRef: 'signing-key' }],
+  empty(entraClientId)
+    ? []
+    : [
+        { name: 'OCILESS_ENTRA_CLIENT_ID', value: entraClientId }
+        { name: 'OCILESS_ENTRA_TENANT_ID', value: entraTenantId }
+      ]
+)
+
+var featureEnv = concat(
+  [
+    { name: 'OCILESS_BLOB_READS', value: blobReads }
+    { name: 'OCILESS_UI', value: string(ui) }
+    { name: 'OCILESS_CACHE_TTL', value: cacheTtl }
+  ],
+  empty(cacheConfig) ? [] : [{ name: 'OCILESS_CACHE', secretRef: 'cache-config' }],
+  empty(webhooks) ? [] : [{ name: 'OCILESS_WEBHOOKS', secretRef: 'webhooks' }]
 )
 
 resource app 'Microsoft.App/containerApps@2024-03-01' = {
@@ -254,7 +342,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
           name: 'registry'
           image: image
           args: ['serve']
-          env: concat(storageEnv, authEnv, [{ name: 'OCILESS_BLOB_READS', value: blobReads }])
+          env: concat(storageEnv, authEnv, featureEnv)
           resources: sizes[size]
           probes: [
             {
@@ -286,7 +374,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
   }
 }
 
-resource pruneJob 'Microsoft.App/jobs@2024-03-01' = if (prune) {
+resource pruneJob 'Microsoft.App/jobs@2024-03-01' = if (runPrune) {
   name: 'job-${name}-prune'
   location: location
   identity: {
@@ -328,7 +416,10 @@ resource pruneJob 'Microsoft.App/jobs@2024-03-01' = if (prune) {
 @description('Registry host for docker login / push / pull, and for registries[].server in Container Apps.')
 output loginServer string = app.properties.configuration.ingress.fqdn
 output url string = 'https://${app.properties.configuration.ingress.fqdn}'
-output storageAccount string = storage.name
+output storageAccount string = storageName
 output containerApp string = app.name
-output pruneJob string = prune ? pruneJob.name : ''
+output pruneJob string = runPrune ? pruneJob.name : ''
+@description('Entra scope for apps and pipelines (az account get-access-token --scope <this>).')
+output tokenScope string = empty(entraClientId) ? '' : 'api://${entraClientId}/.default'
+output uiUrl string = ui ? 'https://${app.properties.configuration.ingress.fqdn}/ui/' : ''
 output environmentId string = envId

@@ -2,8 +2,12 @@
 //
 //	ociless serve      serve the registry (default)
 //	ociless prune      apply tag retention and delete unreferenced content
-//	ociless grant      mint a short-lived token from a static one
+//	ociless grant      mint a short-lived token from a static one (or an Entra token)
+//	ociless import     copy an image from another registry into this one
+//	ociless lock       lock a repository, tag or manifest (unlock to undo)
 //	ociless health     check a running registry (for container health checks)
+//	ociless docker-credential  Docker credential helper that signs in with Entra ID
+//	                   (also runs when the binary is named docker-credential-ociless)
 //	ociless hash       print the SHA-256 of a token (for tokenSha256 in OCILESS_ACCESS)
 //	ociless version
 //
@@ -24,6 +28,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -35,6 +40,8 @@ import (
 	"github.com/nquandt/ociless/storage"
 	"github.com/nquandt/ociless/storage/azstore"
 	"github.com/nquandt/ociless/storage/fsstore"
+	"github.com/nquandt/ociless/ui"
+	"github.com/nquandt/ociless/webhook"
 )
 
 var version = "dev"
@@ -42,6 +49,9 @@ var version = "dev"
 func main() {
 	cmd := "serve"
 	args := os.Args[1:]
+	if strings.HasPrefix(filepath.Base(os.Args[0]), "docker-credential-") {
+		cmd = "docker-credential"
+	}
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		cmd, args = args[0], args[1:]
 	}
@@ -53,6 +63,14 @@ func main() {
 		err = runPrune(args)
 	case "grant":
 		err = grant(args)
+	case "import":
+		err = importImage(args)
+	case "lock":
+		err = lock(args, true)
+	case "unlock":
+		err = lock(args, false)
+	case "docker-credential":
+		err = credentialHelper(args)
 	case "health":
 		err = health(args)
 	case "hash":
@@ -60,7 +78,7 @@ func main() {
 	case "version":
 		fmt.Println(version)
 	default:
-		err = fmt.Errorf("unknown command %q (serve, prune, grant, health, hash, version)", cmd)
+		err = fmt.Errorf("unknown command %q (serve, prune, grant, import, lock, unlock, health, hash, docker-credential, version)", cmd)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ociless:", err)
@@ -85,18 +103,23 @@ func envDuration(k string, def time.Duration) (time.Duration, error) {
 	if v == "" {
 		return def, nil
 	}
-	if strings.HasSuffix(v, "d") {
-		n, err := strconv.Atoi(strings.TrimSuffix(v, "d"))
-		if err != nil {
-			return 0, fmt.Errorf("%s: %w", k, err)
-		}
-		return time.Duration(n) * 24 * time.Hour, nil
-	}
-	d, err := time.ParseDuration(v)
+	d, err := parseDuration(v)
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", k, err)
 	}
 	return d, nil
+}
+
+// parseDuration is time.ParseDuration plus whole days ("14d").
+func parseDuration(v string) (time.Duration, error) {
+	if strings.HasSuffix(v, "d") {
+		n, err := strconv.Atoi(strings.TrimSuffix(v, "d"))
+		if err != nil {
+			return 0, err
+		}
+		return time.Duration(n) * 24 * time.Hour, nil
+	}
+	return time.ParseDuration(v)
 }
 
 func list(v string) []string {
@@ -137,6 +160,7 @@ func openStore(ctx context.Context) (storage.Store, string, error) {
 			Container:        env("OCILESS_CONTAINER", "ociless"),
 			Prefix:           env("OCILESS_PREFIX", ""),
 			PublicEndpoint:   env("OCILESS_REDIRECT_ENDPOINT", ""),
+			ReadOnly:         envBool("OCILESS_READ_ONLY"),
 		}
 		var st *azstore.Store
 		var err error
@@ -168,6 +192,8 @@ func openStore(ctx context.Context) (storage.Store, string, error) {
 //	OCILESS_SIGNING_KEY          key for minted tokens (default: derived from the tokens)
 //	OCILESS_TOKEN_TTL            lifetime of tokens minted for clients (default 15m)
 //	OCILESS_MAX_TOKEN_TTL        longest lifetime `ociless grant` may ask for (default 24h)
+//	OCILESS_ENTRA_TENANT_ID      with OCILESS_ENTRA_CLIENT_ID: accept Microsoft Entra ID tokens
+//	OCILESS_ENTRA_CLIENT_ID      the registry's app registration (roles Registry.Pull/Push/Delete)
 func authConfig() (auth.Config, error) {
 	cfg := auth.Config{Open: envBool("OCILESS_OPEN"), Public: list(env("OCILESS_PUBLIC_REPOS", ""))}
 	if t := env("OCILESS_PUSH_TOKEN", ""); t != "" {
@@ -207,8 +233,12 @@ func authConfig() (auth.Config, error) {
 	if cfg.MaxTokenTTL, err = envDuration("OCILESS_MAX_TOKEN_TTL", 24*time.Hour); err != nil {
 		return cfg, err
 	}
-	if !cfg.Open && len(cfg.Principals) == 0 && len(cfg.Public) == 0 {
-		return cfg, errors.New("no access configured: set OCILESS_PUSH_TOKEN (and OCILESS_PULL_TOKEN), OCILESS_ACCESS, OCILESS_PUBLIC_REPOS, or OCILESS_OPEN=true for a local registry without auth")
+	if id := env("OCILESS_ENTRA_CLIENT_ID", ""); id != "" {
+		cfg.Entra = &auth.Entra{TenantID: env("OCILESS_ENTRA_TENANT_ID", ""), ClientID: id,
+			Issuer: env("OCILESS_ENTRA_ISSUER", ""), KeysURL: env("OCILESS_ENTRA_KEYS_URL", "")}
+	}
+	if !cfg.Open && len(cfg.Principals) == 0 && len(cfg.Public) == 0 && cfg.Entra == nil {
+		return cfg, errors.New("no access configured: set OCILESS_PUSH_TOKEN (and OCILESS_PULL_TOKEN), OCILESS_ENTRA_CLIENT_ID, OCILESS_ACCESS, OCILESS_PUBLIC_REPOS, or OCILESS_OPEN=true for a local registry without auth")
 	}
 	return cfg, nil
 }
@@ -245,21 +275,50 @@ func serve() error {
 	if err != nil {
 		return err
 	}
-	srv := registry.New(registry.Config{
+	cache, err := cacheRules()
+	if err != nil {
+		return err
+	}
+	hooks, err := webhooks()
+	if err != nil {
+		return err
+	}
+	rcfg := registry.Config{
 		Store: st, Auth: az, BlobReads: reads, RedirectTTL: ttl,
 		PublicURL: env("OCILESS_PUBLIC_URL", ""), Logger: log, Version: version,
-	})
+		ReadOnly: envBool("OCILESS_READ_ONLY"), ImmutableTags: list(env("OCILESS_IMMUTABLE_TAGS", "")),
+		Cache: cache, ImportPrivate: envBool("OCILESS_IMPORT_PRIVATE"),
+	}
+	var disp *webhook.Dispatcher
+	if len(hooks) > 0 {
+		if disp, err = webhook.New(hooks, log); err != nil {
+			return err
+		}
+		rcfg.Notify = disp.Notify
+	}
+	if env("OCILESS_UI", "true") != "false" {
+		rcfg.UI = ui.Handler(ui.Files(), "/ui/")
+	}
+	srv, err := registry.New(rcfg)
+	if err != nil {
+		return err
+	}
 	addr := env("OCILESS_LISTEN", ":5000")
 	hs := &http.Server{Addr: addr, Handler: srv, ReadHeaderTimeout: 30 * time.Second}
 	authMode := "tokens"
 	switch {
 	case acfg.Open:
 		authMode = "open (no auth)"
+	case acfg.Entra != nil && len(acfg.Principals) == 0:
+		authMode = "entra"
+	case acfg.Entra != nil:
+		authMode = "entra+tokens"
 	case len(acfg.Principals) == 0:
 		authMode = "public pulls only"
 	}
 	log.Info("ociless listening", "addr", addr, "version", version, "storage", where, "blobReads", reads,
-		"auth", authMode, "principals", len(acfg.Principals), "public", acfg.Public)
+		"auth", authMode, "principals", len(acfg.Principals), "public", acfg.Public, "readOnly", rcfg.ReadOnly,
+		"immutableTags", rcfg.ImmutableTags, "cacheRules", len(cache), "webhooks", len(hooks), "ui", rcfg.UI != nil)
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServe() }()
 	select {
@@ -270,7 +329,13 @@ func serve() error {
 	log.Info("shutting down")
 	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return hs.Shutdown(sctx)
+	err = hs.Shutdown(sctx)
+	if disp != nil {
+		if derr := disp.Close(sctx); derr != nil {
+			log.Warn("webhooks not all delivered before shutdown", "err", derr)
+		}
+	}
+	return err
 }
 
 func runPrune(args []string) error {
@@ -298,8 +363,12 @@ func runPrune(args []string) error {
 	if err != nil {
 		return err
 	}
+	if envBool("OCILESS_READ_ONLY") {
+		return errors.New("this registry is read-only (OCILESS_READ_ONLY); prune the primary instead")
+	}
+	pins := append(list(env("OCILESS_PIN_TAGS", "latest")), list(env("OCILESS_IMMUTABLE_TAGS", ""))...)
 	opts := prune.Options{
-		KeepTags: keep, Pins: list(env("OCILESS_PIN_TAGS", "latest")), KeepUntagged: envBool("OCILESS_KEEP_UNTAGGED"),
+		KeepTags: keep, Pins: pins, KeepUntagged: envBool("OCILESS_KEEP_UNTAGGED"),
 		Grace: grace, UploadTTL: uploadTTL, DryRun: *dry, Logger: log,
 	}
 	log.Info("prune starting", "storage", where, "keepTags", keep, "pins", opts.Pins, "grace", grace,
@@ -317,17 +386,25 @@ func runPrune(args []string) error {
 func grant(args []string) error {
 	fs := flag.NewFlagSet("grant", flag.ExitOnError)
 	reg := fs.String("registry", env("OCILESS_URL", ""), "registry URL (or OCILESS_URL)")
-	tok := fs.String("token", env("OCILESS_TOKEN", ""), "static token to mint from (or OCILESS_TOKEN)")
+	tok := fs.String("token", env("OCILESS_TOKEN", ""), "static token to mint from (or OCILESS_TOKEN); empty: your Entra ID sign-in")
 	ttl := fs.Duration("ttl", 30*time.Minute, "lifetime")
 	var scopes multi
 	fs.Var(&scopes, "scope", "repository:action[,action], e.g. acme/api:pull (repeatable)")
 	_ = fs.Parse(args)
-	if *reg == "" || *tok == "" || len(scopes) == 0 {
-		return errors.New("usage: ociless grant -registry URL -token TOKEN -scope repo:pull [-scope ...] [-ttl 30m]")
+	if *reg == "" || len(scopes) == 0 {
+		return errors.New("usage: ociless grant -registry URL [-token TOKEN] -scope repo:pull [-scope ...] [-ttl 30m]")
 	}
 	base := *reg
 	if !strings.Contains(base, "://") {
 		base = "https://" + base
+	}
+	if *tok == "" {
+		c := &client{base: strings.TrimSuffix(base, "/"), http: &http.Client{Timeout: 60 * time.Second}}
+		t, err := c.entraToken(context.Background())
+		if err != nil {
+			return err
+		}
+		*tok = t
 	}
 	v := url.Values{"service": {"ociless"}, "expires_in": {strconv.Itoa(int(ttl.Seconds()))}}
 	for _, s := range scopes {

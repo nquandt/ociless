@@ -28,7 +28,9 @@ type env struct {
 	st  *fsstore.Store
 }
 
-func newEnv(t *testing.T, mod func(*auth.Config)) *env {
+func newEnv(t *testing.T, mod func(*auth.Config)) *env { return newEnvWith(t, mod, nil) }
+
+func newEnvWith(t *testing.T, mod func(*auth.Config), rmod func(*registry.Config)) *env {
 	t.Helper()
 	st, err := fsstore.New(t.TempDir())
 	if err != nil {
@@ -49,7 +51,15 @@ func newEnv(t *testing.T, mod func(*auth.Config)) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(registry.New(registry.Config{Store: st, Auth: a, BlobReads: registry.ReadsProxy}))
+	rcfg := registry.Config{Store: st, Auth: a, BlobReads: registry.ReadsProxy}
+	if rmod != nil {
+		rmod(&rcfg)
+	}
+	h, err := registry.New(rcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	return &env{t: t, srv: srv, st: st}
 }

@@ -10,6 +10,8 @@ laptop) and push them here, like any registry. ociless doesn't build images.
 - **[How it works](docs/architecture.md)**: diagrams of push, pull, storage layout, auth and prune
 - **[Why it is built this way](docs/why.md)**: the design decisions, the alternatives, and beyond OCI
 - **[Cost estimate](docs/cost-estimate.md)**: a month of a small team vs Azure Container Registry
+- **[ociless and ACR](docs/acr-comparison.md)**: feature by feature against Basic, Standard and Premium, and one registry per team (landing zones)
+- Features: [Entra ID sign-in](docs/entra.md) · [web UI](#web-ui) · [pull-through cache and import](docs/cache.md) · [locks and immutable tags](docs/locks.md) · [webhooks and Event Grid](docs/webhooks.md) · [read-only replicas in other regions](docs/replicas.md) · [scanning and signing](docs/scanning.md)
 - [Azure template reference](deploy/azure/README.md)
 - **[Example](examples/hello)**: build in GitHub Actions, push to ociless, run on Container Apps
 
@@ -35,7 +37,8 @@ cleanup.
 | Builds (`az acr build`, tasks) | yes, billed per second | no: build in CI |
 | Retention | purge tasks you schedule (billed per run); untagged-manifest retention is Premium only | built in: keep N tags, pins, mark and sweep |
 | Push / pull | docker, containerd, podman, crane, oras, helm | the same (OCI distribution 1.1, passes the conformance suite) |
-| Auth | Entra ID, admin user, scoped tokens | static tokens per project, short-lived scoped tokens, anonymous public pulls |
+| Auth | Entra ID, admin user, scoped tokens | Entra ID (app roles, per-repository by user, group or identity), static tokens per project, short-lived scoped tokens, anonymous public pulls |
+| Extras | webhooks, locks, import, cache (Standard+), geo-replication (Premium) | webhooks, locks and immutable tags, import, pull-through cache, read-only replicas, web UI |
 | Cold start | none | a few seconds on the first request after idle |
 
 Prices are approximate; see [docs/cost-estimate.md](docs/cost-estimate.md).
@@ -45,10 +48,15 @@ Prices are approximate; see [docs/cost-estimate.md](docs/cost-estimate.md).
 - **Good:** POCs, demos, side projects, internal tools, and anything whose
   images are pushed a few times a day and pulled when a container starts.
   One registry for several projects, each with its own push and pull tokens.
-- **Not a fit:** heavy public pull traffic, a need for vulnerability scanning,
-  geo-replication or a web UI, or zero cold start on every pull (set
-  `MIN_REPLICAS=1` to remove it, at the cost of an always-on replica). A
-  managed registry or Harbor is better there.
+- **Also good:** one registry per team where every team owns its resources
+  (landing zones): no fixed fee per registry. See
+  [docs/acr-comparison.md](docs/acr-comparison.md).
+- **Not a fit:** heavy public pull traffic, registry-side vulnerability
+  scanning (scan in CI instead: [docs/scanning.md](docs/scanning.md)),
+  writes in several regions, Container Apps / AKS pulling with a managed
+  identity (that only works with ACR; use a pull token), or zero cold start
+  on every pull (set `MIN_REPLICAS=1` to remove it, at the cost of an
+  always-on replica). A managed registry or Harbor is better there.
 
 ## Start here: let your agent set it up
 
@@ -162,6 +170,33 @@ ociless grant -registry $REGISTRY -token $PUSH_TOKEN -scope acme/api:pull -ttl 3
 
 Details, and rotation: [docs/setup.md](docs/setup.md#3-tokens-and-access).
 
+**Entra ID.** With `AUTH=entra ./deploy/azure/deploy.sh`, people and
+pipelines sign in with their own identity: an app registration with the roles
+`Registry.Pull`, `Registry.Push` and `Registry.Delete`, plus per-repository
+access by user, group or managed identity. The registry validates the tokens
+itself. GitHub Actions logs in with OIDC, people with `az login` or the
+bundled Docker credential helper. See [docs/entra.md](docs/entra.md).
+
+## Web UI
+
+`https://<host>/ui/` lists repositories, tags (size, platforms, push time),
+image details (layers, config, signatures and SBOMs), and lets you lock,
+unlock, delete and import, depending on your access. It signs in with Entra
+ID or a token. `OCILESS_UI=false` turns it off.
+
+## Cache, import, locks, webhooks
+
+```bash
+OCILESS_CACHE="docker.io=docker.io,mcr=mcr.microsoft.com"   # docker pull <host>/docker.io/library/nginx
+ociless import -registry https://<host> docker.io/library/redis:7.4 base/redis:7.4
+OCILESS_IMMUTABLE_TAGS="v*"                                   # v1.2.3 can be pushed once, never moved
+ociless lock -registry https://<host> acme/api:prod
+OCILESS_WEBHOOK_URL=https://example.com/hook                  # push and delete events, ACR's payload format
+```
+
+See [docs/cache.md](docs/cache.md), [docs/locks.md](docs/locks.md) and
+[docs/webhooks.md](docs/webhooks.md).
+
 ## Retention
 
 Without cleanup a registry only grows. The prune job (daily in Azure; `ociless
@@ -196,6 +231,13 @@ what it would delete. See [docs/setup.md](docs/setup.md#6-retention).
 | `OCILESS_SIGNING_KEY` | derived from the tokens | key for minted tokens (32+ characters) |
 | `OCILESS_TOKEN_TTL` / `OCILESS_MAX_TOKEN_TTL` | `15m` / `24h` | minted token lifetime / the longest a caller may ask for |
 | `OCILESS_PUBLIC_URL` | from the request | external URL, for the token realm behind unusual proxies |
+| `OCILESS_ENTRA_TENANT_ID` / `OCILESS_ENTRA_CLIENT_ID` | | accept Entra ID tokens for this app registration ([docs/entra.md](docs/entra.md)) |
+| `OCILESS_IMMUTABLE_TAGS` | | tag patterns that can never be moved or deleted (`v*`) |
+| `OCILESS_READ_ONLY` | `false` | refuse every write: a replica ([docs/replicas.md](docs/replicas.md)) |
+| `OCILESS_CACHE` / `OCILESS_CACHE_TTL` | / `1h` | pull-through cache rules ([docs/cache.md](docs/cache.md)) |
+| `OCILESS_IMPORT_PRIVATE` | `false` | let imports reach private and loopback addresses |
+| `OCILESS_WEBHOOKS` | | webhooks as JSON; or `OCILESS_WEBHOOK_URL`, `_SECRET`, `_EVENTS`, `_REPOS` ([docs/webhooks.md](docs/webhooks.md)) |
+| `OCILESS_UI` | `true` | serve the web UI at `/ui/` |
 | `OCILESS_LOG_LEVEL` / `OCILESS_LOG_FORMAT` | `info` / `text` | `debug`…`error` / `text`, `json` |
 
 `ociless prune` uses the same storage settings and:
@@ -203,7 +245,7 @@ what it would delete. See [docs/setup.md](docs/setup.md#6-retention).
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `OCILESS_KEEP_TAGS` | `0` (keep all) | newest tags kept per repository |
-| `OCILESS_PIN_TAGS` | `latest` | tag patterns never deleted (`prod,v*`) |
+| `OCILESS_PIN_TAGS` | `latest` | tag patterns never deleted (`prod,v*`); `OCILESS_IMMUTABLE_TAGS` and locked tags are kept too |
 | `OCILESS_KEEP_UNTAGGED` | `false` | keep images no kept tag reaches |
 | `OCILESS_GRACE` | `14d` | content and manifests younger than this are kept |
 | `OCILESS_UPLOAD_TTL` | `24h` | unfinished uploads older than this are removed |
@@ -211,9 +253,12 @@ what it would delete. See [docs/setup.md](docs/setup.md#6-retention).
 
 ## Repository
 
-- `cmd/ociless`: the binary (`serve`, `prune`, `grant`, `health`, `hash`)
-- `registry/`: the OCI distribution API on a store (routing, uploads, manifests, tags, referrers, token endpoint)
-- `auth/`: tokens, repository scopes, minted tokens
+- `cmd/ociless`: the binary (`serve`, `prune`, `grant`, `import`, `lock`, `unlock`, `health`, `hash`, and the Docker credential helper)
+- `registry/`: the OCI distribution API on a store (routing, uploads, manifests, tags, referrers, token endpoint), the management API for the UI, locks, the pull-through cache and import
+- `auth/`: tokens, Entra ID tokens, repository scopes, minted tokens
+- `upstream/`: a client for pulling from other registries
+- `webhook/`: webhook delivery
+- `web/`: the web UI (React), built into `ui/dist` and embedded by `ui/`
 - `storage/`: the store interface; `azstore` (Azure Blob), `fsstore` (a directory), `storetest` (the suite both pass)
 - `prune/`: tag retention and mark-and-sweep
 - `Dockerfile`, `compose.yaml`: the image and the local stack

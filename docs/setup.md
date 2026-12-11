@@ -10,6 +10,10 @@
 8. [Limits](#8-limits)
 9. [Troubleshooting](#9-troubleshooting)
 
+More: [Entra ID sign-in](entra.md) · [pull-through cache and import](cache.md) ·
+[locks and immutable tags](locks.md) · [webhooks and Event Grid](webhooks.md) ·
+[replicas](replicas.md) · [scanning and signing](scanning.md)
+
 ## 1. Run it locally
 
 ```bash
@@ -120,6 +124,9 @@ Every request is one of:
   for a token scoped to one repository (`repository:acme/api:pull,push`), and
   ociless grants the part of the scope the static token allows. Minted tokens
   last 15 minutes by default.
+- **An Entra ID access token** for the registry's app registration, as the
+  password or as a bearer token, when Entra is configured: see
+  [entra.md](entra.md).
 - **Anonymous.** Only repositories in `OCILESS_PUBLIC_REPOS`.
 
 ### Patterns
@@ -349,8 +356,10 @@ apps at the new registry.
 - **Content is shared.** Two repositories with the same layer store it once.
   Access is still per repository: a client can only read a layer through a
   repository it may pull from and that has the layer.
-- **Not built in:** vulnerability scanning, a web UI, webhooks, geo-replication,
-  pull-through caching of other registries.
+- **Not built in:** vulnerability scanning (scan in CI: [scanning.md](scanning.md)),
+  writes in several regions (read-only [replicas](replicas.md) only), and
+  managed-identity pulls by Container Apps or AKS (they only do that for
+  ACR; use a pull token).
 
 ## 9. Troubleshooting
 
@@ -365,3 +374,7 @@ apps at the new registry.
 | First push after deploy fails with 500, and the log shows 403 from storage | the identity's role assignment takes a minute or two to apply: wait and push again |
 | `docker login` hangs ~10 s once | the registry was scaled to zero; that's the cold start |
 | `docker compose up` fails on port 5000 | macOS AirPlay: `OCILESS_PORT=5050` |
+| `denied: tag … is locked` / `is immutable` | a lock or `OCILESS_IMMUTABLE_TAGS` protects the tag: push a new tag, or unlock it ([locks.md](locks.md)) |
+| `405 … read-only` | a replica (`OCILESS_READ_ONLY`): push to the primary |
+| Entra login: `unauthorized` | the token is for another app or tenant, or expired (about an hour): get a new one, or use the credential helper ([entra.md](entra.md)) |
+| Cache pull: `429` / `TOOMANYREQUESTS` | the upstream rate-limits this registry (Docker Hub anonymous: 100 pulls per 6 hours per IP): add upstream credentials ([cache.md](cache.md)) |

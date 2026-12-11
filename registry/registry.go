@@ -41,20 +41,37 @@ type Config struct {
 	PublicURL string
 	// MaxManifestSize caps manifest bodies (default 4 MiB).
 	MaxManifestSize int64
-	Logger          *slog.Logger
-	Version         string
+	// ReadOnly refuses every write (a replica reading a copy of the storage).
+	ReadOnly bool
+	// ImmutableTags are tag patterns (path.Match syntax, such as "v*") that
+	// can be created but never moved or deleted.
+	ImmutableTags []string
+	// Notify receives push, delete and pull events (webhooks). It must not
+	// block.
+	Notify func(Event)
+	// Cache makes repository prefixes pull-through caches of other
+	// registries.
+	Cache []CacheRule
+	// ImportPrivate lets imports reach private and loopback addresses
+	// (local runs and tests; off in production).
+	ImportPrivate bool
+	// UI serves the web UI under /ui/ (nil: no UI).
+	UI      http.Handler
+	Logger  *slog.Logger
+	Version string
 }
 
 // Server is the registry HTTP handler.
 type Server struct {
-	cfg   Config
-	store storage.Store
-	auth  *auth.Authorizer
-	log   *slog.Logger
+	flight flight
+	cfg    Config
+	store  storage.Store
+	auth   *auth.Authorizer
+	log    *slog.Logger
 }
 
 // New creates a Server.
-func New(cfg Config) *Server {
+func New(cfg Config) (*Server, error) {
 	if cfg.RedirectTTL <= 0 {
 		cfg.RedirectTTL = 10 * time.Minute
 	}
@@ -67,7 +84,11 @@ func New(cfg Config) *Server {
 	if cfg.BlobReads == "" {
 		cfg.BlobReads = ReadsRedirect
 	}
-	return &Server{cfg: cfg, store: cfg.Store, auth: cfg.Auth, log: cfg.Logger}
+	s := &Server{cfg: cfg, store: cfg.Store, auth: cfg.Auth, log: cfg.Logger}
+	if err := s.initCache(); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // Error codes of the distribution spec.
@@ -153,8 +174,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = s.ready(q)
 	case path == "/token" || path == "/v2/token":
 		err = s.token(q)
+	case path == "/" && s.cfg.UI != nil && strings.Contains(r.Header.Get("Accept"), "text/html"):
+		http.Redirect(sw, r, "/ui/", http.StatusFound)
 	case path == "/":
 		writeJSON(sw, http.StatusOK, map[string]string{"service": "ociless", "version": s.cfg.Version, "api": "/v2/"})
+	case s.cfg.UI != nil && path == "/ui":
+		http.Redirect(sw, r, "/ui/", http.StatusMovedPermanently)
+	case s.cfg.UI != nil && strings.HasPrefix(path, "/ui/"):
+		s.cfg.UI.ServeHTTP(sw, r)
+		return
 	case path == "/v2" || path == "/v2/":
 		q.kind = "base"
 		err = s.base(q)
@@ -163,6 +191,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = s.catalog(q)
 	case strings.HasPrefix(path, "/v2/"):
 		err = s.route(q, strings.TrimPrefix(path, "/v2/"))
+	case strings.HasPrefix(path, apiPrefix):
+		err = s.api(q, strings.TrimPrefix(path, apiPrefix))
 	default:
 		err = errf(http.StatusNotFound, codeUnsupported, "not found")
 	}
@@ -219,6 +249,12 @@ func (s *Server) route(q *request, rest string) error {
 		return errf(http.StatusBadRequest, codeNameInvalid, "invalid repository name %q", q.name)
 	}
 	m := q.r.Method
+	if s.cfg.ReadOnly && m != http.MethodGet && m != http.MethodHead {
+		return errReadOnly()
+	}
+	if rule, _ := s.cacheRule(q.name); rule != nil && m != http.MethodGet && m != http.MethodHead && m != http.MethodDelete {
+		return errf(http.StatusForbidden, codeDenied, "%s is a pull-through cache of %s; push elsewhere", rule.Prefix, rule.Upstream)
+	}
 	switch q.kind {
 	case "manifest":
 		switch m {

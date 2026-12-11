@@ -135,6 +135,14 @@ sequenceDiagram
   `OCILESS_PUBLIC_REPOS`.
 - Static tokens also work directly as Basic auth on every endpoint (handy for
   `curl`), and a minted token works as a password.
+- **Entra ID** ([entra.md](entra.md)): an Entra access token for the
+  registry's app registration works as the password or as a bearer token.
+  ociless validates it against the tenant's published signing keys (cached),
+  checks issuer, tenant, audience and expiry, and maps the app roles
+  (`Registry.Pull`/`Push`/`Delete`) plus every access entry naming the
+  caller's object ID, app ID or groups. The token endpoint hands the Entra
+  token back, or, with a shared signing key, mints a scoped token carrying
+  that access, which never outlives the Entra token.
 
 ## Storage layout
 
@@ -147,6 +155,9 @@ repositories/<name>/_manifests/sha256/<hex>           empty, metadata mediatype:
 repositories/<name>/_tags/<tag>                       "sha256:<hex>" (also in metadata)
 repositories/<name>/_referrers/sha256/<subject>/sha256/<hex>
                                                       descriptor of a manifest whose subject is <subject>
+repositories/<name>/_locks/repository                lock: no pushes or deletes in <name>
+repositories/<name>/_locks/tags/<tag>                 lock: the tag can't move or be deleted
+repositories/<name>/_locks/manifests/sha256/<hex>     lock: the manifest can't be deleted
 catalog/<name>                                        empty: <name> has manifests (for /v2/_catalog)
 _uploads/<id>                                         uploads in progress (block blob, hash state in metadata)
 ```
@@ -170,17 +181,49 @@ flowchart TD
   g["sweep blobs/: delete content no remaining link names<br/>and older than grace"]
 ```
 
-The order matters: tags first, then links, then content. Content is deleted
+Locked tags, locked manifests, locked repositories and the immutable tag
+patterns count as pinned. The order matters: tags first, then links, then content. Content is deleted
 only when no repository links it and it is older than the grace age, so a
 push in progress (blobs uploaded, manifest not yet) is safe.
+
+## Beyond the distribution API
+
+```mermaid
+flowchart LR
+  ui[web UI /ui/] --> api[/ociless/api/: repositories, tags, manifests, locks, import, whoami, config/]
+  cli[ociless import · lock · grant] --> api
+  pull[docker pull host/docker.io/library/x] --> cache{cache rule for docker.io?}
+  cache -- miss or TTL over --> up[(upstream registry)]
+  cache --> blob[(Blob Storage)]
+  api --> blob
+  api -- import --> up
+  ev[push · delete · pull · import · lock] --> hooks[webhook queue] --> ep[your endpoints]
+```
+
+- **Management API** (`registry/api.go`): what the web UI and the CLI use,
+  with the same credentials and access rules as `/v2/`. `/ociless/api/config`
+  is public: the UI and the credential helper read the Entra settings there.
+- **Pull-through cache** (`registry/cache.go`): a repository under a cache
+  prefix is filled from the upstream on a miss (one fetch per object, other
+  requests wait), stored like a pushed image, and served from Blob after
+  that. Tags are re-checked with a HEAD after their TTL.
+- **Import**: the same copy code, for every manifest and layer of an image,
+  on request. It only connects to public addresses.
+- **Webhooks** (`webhook/`): handlers emit events; a bounded queue and four
+  workers deliver them with retries, signed with HMAC.
+- **Web UI** (`web/`, React): built into `ui/dist` and embedded in the
+  binary; served at `/ui/` with a strict Content Security Policy.
 
 ## Code
 
 | Package | |
 | --- | --- |
-| `cmd/ociless` | configuration from the environment; `serve`, `prune`, `grant`, `health`, `hash` |
-| `registry` | routes `/v2/…`, uploads, manifests, tags, catalog, referrers, the token endpoint; the storage layout (`layout.go`) |
-| `auth` | static tokens, patterns, scopes, minted tokens |
+| `cmd/ociless` | configuration from the environment; `serve`, `prune`, `grant`, `import`, `lock`, `health`, `hash`, the Docker credential helper |
+| `registry` | routes `/v2/…`, uploads, manifests, tags, catalog, referrers, the token endpoint; the storage layout (`layout.go`); the management API, locks, cache and import, events |
+| `auth` | static tokens, Entra ID tokens, patterns, scopes, minted tokens |
+| `upstream` | a client for other registries (token flow, Basic) |
+| `webhook` | webhook delivery |
+| `ui`, `web` | the embedded web UI and its source |
 | `storage` | the store interface: objects, uploads, signed URLs |
 | `storage/azstore` | Azure Blob: block staging, ETag-guarded appends, server-side copy, user delegation SAS |
 | `storage/fsstore` | a local directory |

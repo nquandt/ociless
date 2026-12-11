@@ -34,6 +34,16 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build web UI (type-check and bundle into ui/dist)
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
       - name: Azurite
         run: |
           docker run -d --name azurite -p 10000:10000 mcr.microsoft.com/azure-storage/azurite \

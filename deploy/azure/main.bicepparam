@@ -5,7 +5,9 @@ using './main.bicep'
 
 param name = 'ociless'
 param image = 'ghcr.io/nquandt/ociless:latest'
-param pushToken = readEnvironmentVariable('OCILESS_PUSH_TOKEN')
+param pushToken = readEnvironmentVariable('OCILESS_PUSH_TOKEN', '')
+param entraClientId = readEnvironmentVariable('OCILESS_ENTRA_CLIENT_ID', '')
+param immutableTags = ''
 param pullToken = readEnvironmentVariable('OCILESS_PULL_TOKEN', '')
 param pushRepos = '*'
 param pullRepos = '*'

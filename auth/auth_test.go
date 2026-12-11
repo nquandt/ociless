@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -45,7 +46,7 @@ func TestConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := a.Password("0123456789abcdef")
+	id, err := a.Password(context.Background(), "0123456789abcdef")
 	if err != nil || id.Subject != "ci" || !id.Allowed("acme/api", Pull) || id.Allowed("acme/api", Delete) {
 		t.Fatalf("%v %+v", err, id)
 	}
@@ -53,7 +54,7 @@ func TestConfig(t *testing.T) {
 	if time.Until(exp) > time.Hour+time.Second {
 		t.Fatal("ttl")
 	}
-	got, err := a.Password(tok)
+	got, err := a.Password(context.Background(), tok)
 	if err != nil || !got.Bearer || !got.Allowed("acme/api", Push) || got.Allowed("acme/api", Delete) || got.Allowed("acme/web", Pull) {
 		t.Fatalf("minted: %v %+v", err, got)
 	}

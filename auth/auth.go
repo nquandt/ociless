@@ -18,6 +18,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -31,6 +32,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
 )
 
 // Actions.
@@ -87,13 +90,17 @@ func matchAny(patterns []string, repo string) bool {
 	return false
 }
 
-// Principal is a static credential.
+// Principal is a static credential, or (with Entra) an Entra ID identity.
 type Principal struct {
 	Name string `json:"name"`
 	// Token is the secret, at least 16 characters. TokenSHA256 (hex) may
 	// be given instead, to keep the secret itself out of the config.
 	Token       string `json:"token,omitempty"`
 	TokenSHA256 string `json:"tokenSha256,omitempty"`
+	// Entra is an Entra object ID (user, group, managed identity or
+	// service principal) or app (client) ID, instead of a token: callers
+	// with an Entra token whose oid, appid/azp or groups match get Access.
+	Entra string `json:"entra,omitempty"`
 	Access
 	hash [32]byte
 }
@@ -116,12 +123,20 @@ type Config struct {
 	MaxTokenTTL time.Duration
 	// Service is the token service name (default "ociless").
 	Service string
+	// Entra accepts Microsoft Entra ID access tokens (nil: off).
+	Entra *Entra
 }
 
 // Authorizer checks credentials and access.
 type Authorizer struct {
-	cfg  Config
-	byID map[string]*Principal
+	cfg      Config
+	byID     map[string]*Principal
+	verifier interface {
+		Verify(ctx context.Context, raw string) (*oidc.IDToken, error)
+	}
+	// stableKey: every replica signs with the same key (configured, or
+	// derived from the static tokens), so minted tokens work everywhere.
+	stableKey bool
 }
 
 // New validates cfg.
@@ -144,6 +159,14 @@ func New(cfg Config) (*Authorizer, error) {
 			return nil, fmt.Errorf("auth: principal %d: invalid name %q", i, p.Name)
 		case a.byID[p.Name] != nil:
 			return nil, fmt.Errorf("auth: duplicate principal %q", p.Name)
+		case p.Entra != "" && p.Token == "" && p.TokenSHA256 == "":
+			if cfg.Entra == nil {
+				return nil, fmt.Errorf("auth: principal %q names an Entra ID but Entra is not configured", p.Name)
+			}
+			a.byID[p.Name] = p
+			continue
+		case p.Entra != "":
+			return nil, fmt.Errorf("auth: principal %q has both a token and an Entra ID", p.Name)
 		case p.Token != "":
 			if len(p.Token) < 16 {
 				return nil, fmt.Errorf("auth: token of %q is shorter than 16 characters", p.Name)
@@ -162,6 +185,13 @@ func New(cfg Config) (*Authorizer, error) {
 		a.byID[p.Name] = p
 		hashes = append(hashes, p.Name+"="+hex.EncodeToString(p.hash[:]))
 	}
+	if cfg.Entra != nil {
+		if cfg.Entra.ClientID == "" || (cfg.Entra.TenantID == "" && cfg.Entra.Issuer == "") {
+			return nil, errors.New("auth: Entra needs a tenant ID and a client ID")
+		}
+		a.verifier = newVerifier(cfg.Entra)
+	}
+	a.stableKey = len(a.cfg.SigningKey) > 0 || len(hashes) > 0
 	if len(a.cfg.SigningKey) == 0 {
 		if len(hashes) == 0 {
 			a.cfg.SigningKey = make([]byte, 32)
@@ -190,6 +220,8 @@ func (a *Authorizer) HasPublic() bool { return len(a.cfg.Public) > 0 }
 // Identity is an authenticated (or anonymous) caller.
 type Identity struct {
 	Subject string
+	// Name is a display name (Entra callers).
+	Name string
 	// Bearer: the caller used a minted token, limited to Scope.
 	Bearer bool
 	Scope  []Grant
@@ -198,7 +230,19 @@ type Identity struct {
 	Expires time.Time
 	access  Access
 	open    bool
+	raw     string // Entra access token
 }
+
+// Access is the caller's access, before any token scope.
+func (id *Identity) Access() Access {
+	if id.open {
+		return Access{Pull: []string{"*"}, Push: []string{"*"}, Delete: []string{"*"}}
+	}
+	return id.access
+}
+
+// Entra reports whether the caller signed in with an Entra token.
+func (id *Identity) Entra() bool { return strings.HasPrefix(id.Subject, EntraSubject) }
 
 // Anonymous reports whether the caller presented no credentials.
 func (id *Identity) Anonymous() bool { return id.Subject == Anonymous }
@@ -254,23 +298,32 @@ func (a *Authorizer) Identify(r *http.Request) (*Identity, error) {
 		if !ok {
 			return nil, ErrUnauthorized
 		}
-		return a.Password(pass)
+		return a.Password(r.Context(), pass)
 	case "bearer":
+		if looksLikeJWT(cred) {
+			return a.entraIdentity(r.Context(), cred)
+		}
 		return a.verify(cred)
 	}
 	return nil, ErrUnauthorized
 }
 
-// Password checks a static token, or a minted token used as a password
-// (`docker login -p <minted token>`).
-func (a *Authorizer) Password(pass string) (*Identity, error) {
+// Password checks a static token, a minted token used as a password
+// (`docker login -p <minted token>`) or an Entra access token.
+func (a *Authorizer) Password(ctx context.Context, pass string) (*Identity, error) {
 	if strings.HasPrefix(pass, tokenPrefix) {
 		return a.verify(pass)
+	}
+	if looksLikeJWT(pass) {
+		return a.entraIdentity(ctx, pass)
 	}
 	sum := sha256.Sum256([]byte(pass))
 	var found *Principal
 	for i := range a.cfg.Principals {
 		p := &a.cfg.Principals[i]
+		if p.Entra != "" {
+			continue
+		}
 		if subtle.ConstantTimeCompare(sum[:], p.hash[:]) == 1 {
 			found = p
 		}
@@ -287,7 +340,7 @@ func (a *Authorizer) accessOf(subject string) (Access, bool) {
 		return Access{Pull: a.cfg.Public}, true
 	}
 	p := a.byID[subject]
-	if p == nil {
+	if p == nil || p.Entra != "" {
 		return Access{}, false
 	}
 	return p.Access, true
@@ -361,13 +414,21 @@ const tokenPrefix = "olt1."
 
 type claims struct {
 	Sub   string  `json:"sub"`
+	Name  string  `json:"name,omitempty"`
 	Scope []Grant `json:"scope"`
-	Iat   int64   `json:"iat"`
-	Exp   int64   `json:"exp"`
+	// Acc is the access of an Entra subject at minting (static subjects
+	// are looked up live instead).
+	Acc *Access `json:"acc,omitempty"`
+	Iat int64   `json:"iat"`
+	Exp int64   `json:"exp"`
 }
 
-// Mint issues a token for id limited to scope (already narrowed).
+// Mint issues a token for id limited to scope (already narrowed). An Entra
+// caller gets its own Entra token back when replicas share no signing key.
 func (a *Authorizer) Mint(id *Identity, scope []Grant, ttl time.Duration) (string, time.Time) {
+	if id.raw != "" && !a.stableKey {
+		return id.raw, id.Expires
+	}
 	if ttl <= 0 {
 		ttl = a.cfg.TokenTTL
 	}
@@ -380,7 +441,12 @@ func (a *Authorizer) Mint(id *Identity, scope []Grant, ttl time.Duration) (strin
 	if scope == nil {
 		scope = []Grant{}
 	}
-	body, _ := json.Marshal(claims{Sub: id.Subject, Scope: scope, Iat: now.Unix(), Exp: exp.Unix()})
+	c := claims{Sub: id.Subject, Scope: scope, Iat: now.Unix(), Exp: exp.Unix()}
+	if id.Entra() {
+		acc := id.access
+		c.Acc, c.Name = &acc, id.Name
+	}
+	body, _ := json.Marshal(c)
 	payload := base64.RawURLEncoding.EncodeToString(body)
 	return tokenPrefix + payload + "." + a.sign(payload), exp
 }
@@ -409,8 +475,24 @@ func (a *Authorizer) verify(tok string) (*Identity, error) {
 		return nil, ErrUnauthorized
 	}
 	acc, ok := a.accessOf(c.Sub)
+	if strings.HasPrefix(c.Sub, EntraSubject) && c.Acc != nil && a.verifier != nil {
+		acc, ok = *c.Acc, true
+	}
 	if !ok {
 		return nil, ErrUnauthorized
 	}
-	return &Identity{Subject: c.Sub, Bearer: true, Scope: c.Scope, Expires: time.Unix(c.Exp, 0), access: acc}, nil
+	return &Identity{Subject: c.Sub, Name: c.Name, Bearer: true, Scope: c.Scope, Expires: time.Unix(c.Exp, 0), access: acc}, nil
+}
+
+// EntraConfig is the Entra configuration (nil when off).
+func (a *Authorizer) EntraConfig() *Entra { return a.cfg.Entra }
+
+// HasTokens reports whether static tokens are configured.
+func (a *Authorizer) HasTokens() bool {
+	for _, p := range a.cfg.Principals {
+		if p.Entra == "" {
+			return true
+		}
+	}
+	return false
 }
