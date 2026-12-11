@@ -74,6 +74,11 @@ Or attach the secret to the namespace's `default` service account
 (`kubectl patch serviceaccount default -p '{"imagePullSecrets":[{"name":"ociless"}]}'`).
 `az aks update --attach-acr` doesn't apply: that's ACR-only.
 
+With Entra on the registry and workload identity on the cluster, skip the
+static token: `deploy/aks/pull-secret.yaml` runs `ociless pull-secret`, which
+keeps an `ociless-pull` Secret filled with a short-lived Entra token in the
+namespaces you list (setup in `deploy/aks/README.md`).
+
 ## App Service (custom container)
 
 ```bash

@@ -112,6 +112,10 @@ and run them only with their go-ahead.
 Follow `references/pull.md`: Container Apps `registries` with the pull token
 as the password secret, or an `imagePullSecret` for AKS/Kubernetes. Change
 image references from the old registry to `<host>/<project>/<image>:<tag>`.
+Managed-identity pulls (`registries[].identity`, kubelet identity) are
+ACR-only; when the registry uses Entra, prefer a Key Vault-referenced token
+for Container Apps and the `ociless pull-secret` refresher for AKS
+(`docs/managed-identity.md`, `deploy/aks/`).
 
 ## 6. Retention
 

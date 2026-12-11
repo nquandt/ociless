@@ -85,10 +85,12 @@ model where each team owns its resources.
 
 ## What you give up
 
-- **Platform pulls with managed identity.** This is the one gap that needs a
-  credential: Container Apps and AKS pull from ociless with a pull token.
-  Keep one per team, limited to its repositories, and rotate it like any
-  secret.
+- **Platform pulls with managed identity.** Container Apps, Container
+  Instances and AKS pull from ociless with a username and password. On AKS,
+  `ociless pull-secret` makes that a short-lived Entra token from workload
+  identity; on Container Apps the token can sit in Key Vault and be read by
+  the app's identity ([managed-identity.md](managed-identity.md)). Keep one
+  token per team, limited to its repositories.
 - **Someone to call.** You run it: updates (new image tags), the occasional
   look at logs. It's one stateless container and a storage account, but it's
   yours.

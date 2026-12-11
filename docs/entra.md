@@ -136,19 +136,25 @@ Entra token it came from.
 
 ## Runtime pulls
 
-Container Apps (`registries[].identity`) and AKS (the kubelet identity) can
-pull with a managed identity **only from Azure Container Registry**: both use
-ACR's own token exchange and only for `*.azurecr.io` hosts. There is no
-supported way to point them at another registry with Entra credentials (see
+Container Apps (`registries[].identity`) and AKS (the kubelet identity) are
+documented to pull with a managed identity only from Azure Container
+Registry: they use ACR's own token exchange (see
 [the research notes](research/acr-parity-notes.md#2-managed-identity-image-pull-from-a-non-acr-registry)).
-So for image pulls by the platform, use the pull token (username anything,
-password the token) as before, ideally a per-team pull token limited to the
-team's repositories, or make the repositories public on a private network.
-Everything else (people, pipelines, scripts, the UI) can use Entra.
+For AKS this is certain (the kubelet only matches ACR host names); for
+Container Apps and Container Instances it is untested, and
+[research/managed-identity-test-prompt.md](research/managed-identity-test-prompt.md)
+is a brief for finding out.
 
-On AKS, a controller that refreshes `imagePullSecrets` from a workload
-identity (the pattern of the `msi-acrpull` project) would bridge the gap;
-ociless doesn't ship one.
+Until then, platforms pull with a username and password, without a
+long-lived secret in your templates:
+
+- **AKS**: `ociless pull-secret` keeps an `imagePullSecret` filled with a
+  short-lived Entra token from workload identity ([deploy/aks](../deploy/aks/README.md)).
+- **Container Apps**: the pull token in Key Vault, read by the app's
+  managed identity.
+- **Container Instances**: the pull token from Key Vault at deploy time.
+
+Details: [managed-identity.md](managed-identity.md).
 
 ## Notes
 

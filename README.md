@@ -11,7 +11,7 @@ laptop) and push them here, like any registry. ociless doesn't build images.
 - **[Why it is built this way](docs/why.md)**: the design decisions, the alternatives, and beyond OCI
 - **[Cost estimate](docs/cost-estimate.md)**: a month of a small team vs Azure Container Registry
 - **[ociless and ACR](docs/acr-comparison.md)**: feature by feature against Basic, Standard and Premium, and one registry per team (landing zones)
-- Features: [Entra ID sign-in](docs/entra.md) · [web UI](#web-ui) · [pull-through cache and import](docs/cache.md) · [locks and immutable tags](docs/locks.md) · [webhooks and Event Grid](docs/webhooks.md) · [read-only replicas in other regions](docs/replicas.md) · [scanning and signing](docs/scanning.md)
+- Features: [Entra ID sign-in](docs/entra.md) · [web UI](#web-ui) · [pull-through cache and import](docs/cache.md) · [locks and immutable tags](docs/locks.md) · [webhooks and Event Grid](docs/webhooks.md) · [read-only replicas in other regions](docs/replicas.md) · [scanning and signing](docs/scanning.md) · [pulls from Container Apps, AKS and ACI](docs/managed-identity.md)
 - [Azure template reference](deploy/azure/README.md)
 - **[Example](examples/hello)**: build in GitHub Actions, push to ociless, run on Container Apps
 
@@ -197,6 +197,21 @@ OCILESS_WEBHOOK_URL=https://example.com/hook                  # push and delete 
 See [docs/cache.md](docs/cache.md), [docs/locks.md](docs/locks.md) and
 [docs/webhooks.md](docs/webhooks.md).
 
+## Pulls from Container Apps, AKS and Container Instances
+
+Azure runtimes pull from ociless with a username and password (managed
+identity pulls are ACR-only). Keep that credential short-lived or out of
+your templates:
+
+```bash
+# AKS: an in-cluster refresher keeps imagePullSecrets filled with ~1 h Entra tokens (workload identity)
+ociless pull-secret -registry https://<host> -namespace apps,jobs -interval 20m
+```
+
+Container Apps can read the pull token from Key Vault with the app's
+identity. See [docs/managed-identity.md](docs/managed-identity.md) and
+[deploy/aks](deploy/aks/README.md).
+
 ## Retention
 
 Without cleanup a registry only grows. The prune job (daily in Azure; `ociless
@@ -263,6 +278,7 @@ what it would delete. See [docs/setup.md](docs/setup.md#6-retention).
 - `prune/`: tag retention and mark-and-sweep
 - `Dockerfile`, `compose.yaml`: the image and the local stack
 - `deploy/azure/`: Bicep and the deploy script
+- `deploy/aks/`: the pull Secret refresher for AKS (workload identity)
 - `examples/hello/`: an app built in CI, pushed here, run on Container Apps
 - `skills/ociless/`: the agent skill
 - `scripts/conformance.sh`: runs the OCI distribution-spec conformance suite

@@ -71,6 +71,8 @@ func main() {
 		err = lock(args, false)
 	case "docker-credential":
 		err = credentialHelper(args)
+	case "pull-secret":
+		err = pullSecret(args)
 	case "health":
 		err = health(args)
 	case "hash":
@@ -78,7 +80,7 @@ func main() {
 	case "version":
 		fmt.Println(version)
 	default:
-		err = fmt.Errorf("unknown command %q (serve, prune, grant, import, lock, unlock, health, hash, docker-credential, version)", cmd)
+		err = fmt.Errorf("unknown command %q (serve, prune, grant, import, lock, unlock, pull-secret, health, hash, docker-credential, version)", cmd)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ociless:", err)

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 
@@ -132,9 +133,16 @@ func newClient(fs *flag.FlagSet, args []string) (*client, []string, error) {
 // Azure identity is at hand (az login, managed identity, workload identity
 // such as GitHub OIDC).
 func (c *client) entraToken(ctx context.Context) (string, error) {
+	tok, err := c.entraAccessToken(ctx)
+	return tok.Token, err
+}
+
+// entraAccessToken is entraToken with the token's expiry.
+func (c *client) entraAccessToken(ctx context.Context) (azcore.AccessToken, error) {
+	var none azcore.AccessToken
 	resp, err := c.http.Get(c.base + "/ociless/api/config")
 	if err != nil {
-		return "", err
+		return none, err
 	}
 	defer resp.Body.Close()
 	var cfg struct {
@@ -144,20 +152,20 @@ func (c *client) entraToken(ctx context.Context) (string, error) {
 		} `json:"entra"`
 	}
 	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&cfg) != nil {
-		return "", fmt.Errorf("%s does not look like an ociless registry", c.base)
+		return none, fmt.Errorf("%s does not look like an ociless registry", c.base)
 	}
 	if cfg.Entra == nil {
-		return "", errors.New("the registry does not use Entra ID: pass -token")
+		return none, errors.New("the registry does not use Entra ID: pass -token")
 	}
 	cred, err := azidentity.NewDefaultAzureCredential(&azidentity.DefaultAzureCredentialOptions{TenantID: cfg.Entra.TenantID})
 	if err != nil {
-		return "", err
+		return none, err
 	}
 	tok, err := cred.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{cfg.Entra.AppScope}, TenantID: cfg.Entra.TenantID})
 	if err != nil {
-		return "", fmt.Errorf("getting an Entra token for %s: %w", cfg.Entra.AppScope, err)
+		return none, fmt.Errorf("getting an Entra token for %s: %w", cfg.Entra.AppScope, err)
 	}
-	return tok.Token, nil
+	return tok, nil
 }
 
 func (c *client) do(method, path string, body any) ([]byte, error) {
